@@ -6,11 +6,10 @@ import time
 import tracemalloc
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-# Asegurar acceso a src/ desde experimentos/
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from src.backtracking import resolver_backtracking
-from src.bron_kerbosch import resolver_bron_kerbosch
+from src.bron_kerbosch import resolver_bk_eppstein, resolver_bk_tomita
 from src.fuerza_bruta import resolver_fuerza_bruta
 from src.grafos import es_clique_valido, generar_erdos_renyi
 from src.grasp import resolver_grasp
@@ -21,19 +20,20 @@ Graph = List[Set[int]]
 TIMEOUT_SEGUNDOS = 30.0
 INSTANCIAS_POR_CONFIG = 10
 REPETICIONES_GRASP = 5
-DENSIDADES = [0.2, 0.5, 0.8]
+DENSIDADES = [0.2, 0.5, 0.65, 0.8]
 
 # Regímenes de tamaño n según viabilidad asintótica
-REGIMEN_1 = [8, 10, 12, 14, 16, 18, 20, 22]      # Todos los algoritmos (incluye Fuerza Bruta)
-REGIMEN_2 = [25, 30, 35, 40, 50]                 # Backtracking, Bron-Kerbosch, GRASP
-REGIMEN_3 = [60, 80, 100, 150, 200]              # Bron-Kerbosch, GRASP
+REGIMEN_1 = [8, 10, 12, 14, 16, 18, 20, 22]      # Los 5 algoritmos (incluye Fuerza Bruta)
+REGIMEN_2 = [25, 30, 35, 40, 50]                 # Backtracking, BK-Tomita+BB, BK-Eppstein+BB, GRASP
+REGIMEN_3 = [60, 80, 100, 150, 200]              # BK-Tomita+BB, BK-Eppstein+BB, GRASP
 
 TODOS_LOS_N = REGIMEN_1 + REGIMEN_2 + REGIMEN_3
 
 ALGORITMOS: Dict[str, Callable[..., Tuple[Set[int], int]]] = {
     "Fuerza Bruta": resolver_fuerza_bruta,
     "Backtracking": resolver_backtracking,
-    "Bron-Kerbosch": resolver_bron_kerbosch,
+    "BK-Tomita+BB": resolver_bk_tomita,
+    "BK-Eppstein+BB": resolver_bk_eppstein,
     "GRASP": resolver_grasp,
 }
 
@@ -90,7 +90,7 @@ def algoritmo_aplica(nombre: str, n: int) -> bool:
         return n in REGIMEN_1
     if nombre == "Backtracking":
         return n in (REGIMEN_1 + REGIMEN_2)
-    return True  # Bron-Kerbosch y GRASP se evalúan en todos los regímenes
+    return True  # BK-Tomita+BB, BK-Eppstein+BB y GRASP se evalúan en todos los regímenes
 
 
 def ejecutar_experimentos(ruta_salida: str = "resultados/metricas_crudas.csv") -> None:
@@ -98,7 +98,8 @@ def ejecutar_experimentos(ruta_salida: str = "resultados/metricas_crudas.csv") -
 
     # Warm-up preliminar para estabilizar caché e intérprete
     grafo_warmup = generar_erdos_renyi(10, 0.5, seed=0)
-    resolver_bron_kerbosch(grafo_warmup)
+    resolver_bk_tomita(grafo_warmup)
+    resolver_bk_eppstein(grafo_warmup)
     resolver_grasp(grafo_warmup, max_iter=10, seed=0)
 
     campos = [
@@ -125,13 +126,18 @@ def ejecutar_experimentos(ruta_salida: str = "resultados/metricas_crudas.csv") -
                 print(f"\n=== Evaluando n={n}, densidad p={p} ===")
 
                 for inst_id in range(INSTANCIAS_POR_CONFIG):
-                    semilla_grafo = 1000 * int(p * 10) + 100 * n + inst_id
+                    semilla_grafo = 10000 * int(round(p * 100)) + 100 * n + inst_id
                     adj = generar_erdos_renyi(n=n, p=p, seed=semilla_grafo)
                     optimo_exacto: Optional[int] = None
 
-                    # Evaluar primero los exactos (ordenados del más rápido al más lento)
-                    # para obtener el óptimo de referencia cuando sea factible
-                    orden_ejecucion = ["Bron-Kerbosch", "Backtracking", "Fuerza Bruta", "GRASP"]
+                    # Evaluar primero los exactos para obtener el óptimo de referencia w(G)
+                    orden_ejecucion = [
+                        "BK-Eppstein+BB",
+                        "BK-Tomita+BB",
+                        "Backtracking",
+                        "Fuerza Bruta",
+                        "GRASP",
+                    ]
 
                     for nombre_alg in orden_ejecucion:
                         if not algoritmo_aplica(nombre_alg, n):
@@ -155,10 +161,18 @@ def ejecutar_experimentos(ruta_salida: str = "resultados/metricas_crudas.csv") -
                             gap: Optional[float] = None
 
                             if estado == "OK" and clique is not None:
-                                assert es_clique_valido(adj, clique), f"Clique inválido en {nombre_alg}"
+                                assert es_clique_valido(adj, clique), (
+                                    f"Clique inválido en {nombre_alg}"
+                                )
                                 tam_clique = len(clique)
 
                                 if nombre_alg != "GRASP":
+                                    if optimo_exacto is not None:
+                                        assert tam_clique == optimo_exacto, (
+                                            f"Discrepancia entre exactos en n={n}, p={p}, "
+                                            f"inst={inst_id}: {nombre_alg} halló {tam_clique} "
+                                            f"vs {optimo_exacto}"
+                                        )
                                     optimo_exacto = tam_clique
                                     gap = 0.0
                                 elif optimo_exacto is not None and optimo_exacto > 0:
@@ -172,7 +186,9 @@ def ejecutar_experimentos(ruta_salida: str = "resultados/metricas_crudas.csv") -
                                 "repeticion": rep,
                                 "estado": estado,
                                 "tamano_clique": tam_clique if tam_clique is not None else "",
-                                "optimo_referencia": optimo_exacto if optimo_exacto is not None else "",
+                                "optimo_referencia": (
+                                    optimo_exacto if optimo_exacto is not None else ""
+                                ),
                                 "gap_porcentaje": f"{gap:.4f}" if gap is not None else "",
                                 "tiempo_ms": f"{t_ms:.4f}" if t_ms is not None else "",
                                 "memoria_kb": f"{mem_kb:.2f}" if mem_kb is not None else "",
@@ -180,7 +196,10 @@ def ejecutar_experimentos(ruta_salida: str = "resultados/metricas_crudas.csv") -
                             })
                             archivo_csv.flush()
 
-                    print(f"  Instancia {inst_id + 1}/{INSTANCIAS_POR_CONFIG} completada (ω={optimo_exacto or 'N/A'})")
+                    print(
+                        f"  Instancia {inst_id + 1}/{INSTANCIAS_POR_CONFIG} "
+                        f"completada (ω={optimo_exacto if optimo_exacto is not None else 'N/A'})"
+                    )
 
 
 if __name__ == "__main__":
